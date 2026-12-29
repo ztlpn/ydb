@@ -4,13 +4,16 @@
 
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/scheme/scheme_type_info.h>
 #include <ydb/core/testlib/test_client.h>
 #include <ydb/core/testlib/tablet_helpers.h>
+#include <ydb/core/tx/long_tx_service/public/lock_handle.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/tx/tx_proxy/upload_rows.h>
 
 #include <library/cpp/testing/unittest/registar.h>
+#include <library/cpp/time_provider/monotonic.h>
 
 namespace NKikimr {
 
@@ -252,6 +255,175 @@ Y_UNIT_TEST_SUITE(TTxDataShardUploadRows) {
         }
     }
 
+    Y_UNIT_TEST_TWIN(BulkUpsertOverlappingParts, WithWriteLock) {
+        constexpr ui32 PartCount = 50;
+        constexpr ui32 BatchSize = 10'000;
+        constexpr ui32 KeyStride = PartCount + 1;
+        constexpr ui32 ProbesPerGap = 5;
+        constexpr ui32 RowsPerPart = (BatchSize + ProbesPerGap - 1) / ProbesPerGap + 1;
+
+        TPortManager pm;
+        TServerSettings settings(pm.GetPort(2134));
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+        settings.AppConfig->MutableDataShardConfig()->SetStatsReportIntervalSeconds(0);
+        Tests::TServer::TPtr server = new TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        auto sender = runtime.AllocateEdgeActor();
+        InitRoot(server, sender);
+
+        // Allow up to 60 small parts in the first generation.
+        // Flush each seed batch separately and keep the single locked row in memory.
+        auto policy = NLocalDb::CreateDefaultUserTablePolicy();
+        policy->MinDataPageSize = 256_KB;
+        policy->InMemSizeToSnapshot = 1_MB;
+        policy->InMemStepsToSnapshot = 1;
+        policy->InMemForceSizeToSnapshot = 4_MB;
+        auto& gen = policy->Generations.front();
+        gen.SizeToCompact = 100_MB;
+        gen.CountToCompact = 40;
+        gen.ForceCountToCompact = 60;
+        gen.ForceSizeToCompact = 140_MB;
+        gen.ExtraCompactionPercent = 0;
+        gen.ExtraCompactionExpPercent = 0;
+        gen.ExtraCompactionMinSize = 0;
+        gen.ExtraCompactionExpMaxSize = 0;
+        gen.UpliftPartSize = 0;
+
+        auto opts = TShardedTableOptions()
+            .Shards(1)
+            .Columns({})
+            .Families({{.Id = 0, .ColumnCodec = NKikimrSchemeOp::ColumnCodecLZ4}})
+            .ExecutorCacheSize(4_MB)
+            .Policy(policy.Get());
+
+        Ydb::Table::BulkUpsertRequest schema;
+        schema.set_table("/Root/table-1");
+        auto* rowType = schema.mutable_rows()->mutable_type()->mutable_list_type()->mutable_item()->mutable_struct_type();
+        auto addColumn = [&](const char* name, Ydb::Type::PrimitiveTypeId id, bool key) {
+            opts.Columns_.emplace_back(name, NScheme::TypeName(NScheme::TTypeInfo(id)), key, false);
+            auto* member = rowType->add_members();
+            member->set_name(name);
+            member->mutable_type()->set_type_id(id);
+        };
+        addColumn("key1", Ydb::Type::INT64, true);
+        addColumn("key2", Ydb::Type::UINT8, true);
+        addColumn("key3", Ydb::Type::UINT64, true);
+        addColumn("key4", Ydb::Type::UINT64, true);
+        addColumn("key5", Ydb::Type::UTF8, true);
+        addColumn("key6", Ydb::Type::UINT8, true);
+        addColumn("key7", Ydb::Type::UTF8, true);
+        addColumn("key8", Ydb::Type::INT32, true);
+        addColumn("key9", Ydb::Type::INT32, true);
+        addColumn("key10", Ydb::Type::UTF8, true);
+        addColumn("value1", Ydb::Type::UTF8, false);
+        addColumn("value2", Ydb::Type::UTF8, false);
+        auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "table-1", opts);
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 1);
+        const ui64 shard = shards.front();
+
+        auto makeBatch = [&](ui32 count, ui64 first, ui64 step) {
+            auto request = schema;
+            auto* rows = request.mutable_rows()->mutable_value();
+            const TString payload(512, 'x');
+            for (ui32 i = 0; i < count; ++i) {
+                const ui64 key4 = first + i * step;
+                auto* row = rows->add_items();
+                row->add_items()->set_int64_value(1);
+                row->add_items()->set_uint32_value(2);
+                row->add_items()->set_uint64_value(3);
+                row->add_items()->set_uint64_value(key4);
+                row->add_items()->set_text_value("key5");
+                row->add_items()->set_uint32_value(6);
+                row->add_items()->set_text_value("key7");
+                row->add_items()->set_int32_value(8);
+                row->add_items()->set_int32_value(9);
+                row->add_items()->set_text_value("key10");
+                row->add_items()->set_text_value("value_" + ToString(key4));
+                row->add_items()->set_text_value(payload);
+            }
+            return request;
+        };
+        auto upload = [&](Ydb::Table::BulkUpsertRequest request) {
+            using TEvBulkUpsert = NGRpcService::TGrpcRequestOperationCall<
+                Ydb::Table::BulkUpsertRequest, Ydb::Table::BulkUpsertResponse>;
+            auto future = NRpcService::DoLocalRpc<TEvBulkUpsert>(std::move(request), "/Root", "", runtime.GetActorSystem(0));
+            auto response = AwaitResponse(runtime, std::move(future));
+            UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), Ydb::StatusIds::SUCCESS, response.ShortDebugString());
+        };
+
+        // Only key4 varies. Seed one row per part in every fifth group of 51 keys.
+        // The last key of each group is a miss inside all 50 ranges.
+        NKikimrTableStats::TTableStats stats;
+        for (ui32 part = 0; part < PartCount; ++part) {
+            upload(makeBatch(RowsPerPart, part, ProbesPerGap * KeyStride));
+            stats = WaitTableStats(runtime, shard, [part](const auto& report) {
+                return report.GetPartCount() >= part + 1;
+            }).GetTableStats();
+            UNIT_ASSERT_VALUES_EQUAL(stats.GetPartCount(), part + 1);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(stats.GetRowCount(), PartCount * RowsPerPart);
+        UNIT_ASSERT_GE(stats.GetSearchHeight(), PartCount);
+        UNIT_ASSERT_VALUES_EQUAL(stats.GetByKeyFilterSize(), 0);
+        Cerr << "BulkUpsert parts=" << stats.GetPartCount() << " searchHeight=" << stats.GetSearchHeight()
+             << " dataBytes=" << stats.GetDataSize() << " writeLock=" << WithWriteLock << Endl;
+
+        // A pending write makes TTxUploadRows check conflicts for every row.
+        // Put it on the very last key so that all preceding lookups miss.
+        NLongTxService::TLockHandle lockHandle;
+        NKikimrDataEvents::TLock lock;
+        if (WithWriteLock) {
+            lockHandle = NLongTxService::TLockHandle(1234567890001, runtime.GetActorSystem(0));
+            const ui64 lastKey4 = PartCount + (BatchSize - 1) * KeyStride;
+            const std::vector<TCell> cells = {
+                TCell::Make<i64>(1), TCell::Make<ui8>(2), TCell::Make<ui64>(3), TCell::Make(lastKey4),
+                TCell("key5", 4), TCell::Make<ui8>(6), TCell("key7", 4), TCell::Make<i32>(8),
+                TCell::Make<i32>(9), TCell("key10", 5), TCell("uncommitted", 11)};
+
+            using TEvWrite = NKikimrDataEvents::TEvWrite;
+            auto request = MakeWriteRequest(std::nullopt, TEvWrite::MODE_IMMEDIATE, TEvWrite::TOperation::OPERATION_UPSERT,
+                tableId, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}, cells);
+            request->SetLockId(lockHandle.GetLockId(), lockHandle.GetLockNodeId());
+            auto result = Write(runtime, sender, shard, std::move(request), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+            UNIT_ASSERT_VALUES_EQUAL(result.GetTxLocks().size(), 1);
+            lock = result.GetTxLocks(0);
+        }
+
+        auto batch = makeBatch(BatchSize, PartCount, KeyStride);
+        const auto actor = ResolveTablet(runtime, shard);
+        ui32 requests = 0;
+        TVector<std::pair<TString, TDuration>> timings;
+        auto observer = runtime.AddObserver([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetRecipientRewrite() != actor) {
+                return;
+            }
+            if (ev->GetTypeRewrite() == TEvDataShard::EvUploadRowsRequest) {
+                ++requests;
+                UNIT_ASSERT_VALUES_EQUAL(ev->Get<TEvDataShard::TEvUploadRowsRequest>()->Record.RowsSize(), BatchSize);
+            }
+            // Direct delivery is synchronous in the single-threaded test runtime.
+            // Taking ownership here also prevents the dispatcher from sending twice.
+            const auto name = ev->GetTypeName();
+            const auto start = TMonotonic::Now();
+            runtime.Send(ev.Release());
+            timings.emplace_back(name, TMonotonic::Now() - start);
+        });
+        const auto start = TMonotonic::Now();
+        upload(std::move(batch));
+        const auto elapsed = TMonotonic::Now() - start;
+        observer.Remove();
+
+        TDuration longest = TDuration::Zero();
+        for (const auto& [name, duration] : timings) {
+            longest = Max(longest, duration);
+            Cerr << "BulkUpsert event=" << name << " elapsed=" << duration << Endl;
+        }
+        Cerr << "BulkUpsert rows=" << BatchSize << " writeLock=" << WithWriteLock << " events=" << timings.size()
+             << " longest=" << longest << " total=" << elapsed << Endl;
+        UNIT_ASSERT_VALUES_EQUAL(requests, 1);
+        if (WithWriteLock) {
+            CommitLock(runtime, sender, shard, lock, NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN);
+        }
+    }
 
     Y_UNIT_TEST(TestUploadShadowRowsShadowData) {
         TPortManager pm;
